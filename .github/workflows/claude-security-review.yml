@@ -115,7 +115,7 @@ jobs:
           # nothing when the file may not change in a release PR.
           allowed_lines_for() {
             case "$1" in
-              CHANGELOG.md|VERSION|.release-please-manifest.json) echo '.*' ;;
+              CHANGELOG.md|*/CHANGELOG.md|VERSION|.release-please-manifest.json) echo '.*' ;;
               pubspec.yaml|charts/*/Chart.yaml) echo '^version: [0-9]+\.[0-9]+\.[0-9]+(\+[0-9]+)?$' ;;
               metadata/*.yml) echo '^(CurrentVersion: [0-9]+\.[0-9]+\.[0-9]+|CurrentVersionCode: [0-9]+)$' ;;
             esac
@@ -133,7 +133,8 @@ jobs:
               echo "Not a release file: $filename"
               return 1
             fi
-            if [ "$status" != modified ] && [ "$filename" != CHANGELOG.md ]; then
+            # Only a changelog may be new: the first release PR creates it.
+            if [ "$status" != modified ] && [ "$(basename "$filename")" != CHANGELOG.md ]; then
               echo "File is $status, not modified: $filename"
               return 1
             fi
