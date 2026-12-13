@@ -1,0 +1,36 @@
+# Callers: Kevin repos. Fails a pull request whose title is not a
+# Conventional Commit ("fix: ...", "feat(app): ...", "feat!: ...").
+#
+# Kevin repos squash-merge, so the PR title becomes the commit on main, and
+# release-please reads those commits to pick the next version:
+#   fix: -> patch, feat: -> minor, a "!" after the type -> major.
+# Keep the job id "pr-title": the check is "pr-title / pr-title", and the
+# ci-checks ruleset requires that name.
+name: PR title
+
+on:
+  workflow_call:
+
+permissions: {}
+
+jobs:
+  pr-title:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      # The title comes in through env, never inside the script text, so a
+      # title cannot inject shell commands.
+      - name: Is the title a Conventional Commit?
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          set -euo pipefail
+          types="feat|fix|perf|refactor|docs|test|build|ci|chore|revert|deps"
+          pattern="^($types)(\([a-z0-9._/-]+\))?!?: [^ ].*"
+          if [[ "$TITLE" =~ $pattern ]]; then
+            echo "OK: $TITLE"
+            exit 0
+          fi
+          echo "::error::The PR title must be a Conventional Commit, like 'fix: stop the crash on start' or 'feat(app): add dark mode'. Types: ${types//|/, }. A '!' after the type (feat!:) marks a breaking change."
+          exit 1
