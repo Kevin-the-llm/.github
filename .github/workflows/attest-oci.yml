@@ -1,0 +1,67 @@
+name: Attest images
+
+# Signs SLSA build provenance for container images and Helm charts that a
+# build job in the calling run pushed to ghcr.io/kevin-the-llm. It runs as
+# its own job, so the build steps never hold the signing token: that split
+# is what makes it SLSA Build Level 3. The attestation also goes to ghcr.io.
+#
+# Call it from a job with these permissions:
+#   id-token: write
+#   attestations: write
+#   artifact-metadata: write
+#   packages: write
+#
+# Check an image with:
+#   gh attestation verify oci://ghcr.io/kevin-the-llm/IMAGE:VERSION \
+#     --repo kevin-the-llm/REPO \
+#     --signer-workflow kevin-the-llm/.github/.github/workflows/attest-oci.yml
+on:
+  workflow_call:
+    inputs:
+      images:
+        description: >
+          A JSON list of the pushed images, each one as
+          ghcr.io/kevin-the-llm/NAME@sha256:DIGEST, with no tag.
+        type: string
+        required: true
+
+permissions: {}
+
+jobs:
+  attest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        image: ${{ fromJSON(inputs.images) }}
+    permissions:
+      id-token: write           # to get the Sigstore signing certificate
+      attestations: write       # to store the attestation on the calling repo
+      artifact-metadata: write  # to record where the image is stored
+      packages: write           # to push the attestation next to the image
+    steps:
+      - name: Split the image into its name and digest
+        id: subject
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          case "$IMAGE" in
+            ghcr.io/kevin-the-llm/*@sha256:*) ;;
+            *)
+              echo "::error::Not an image in ghcr.io/kevin-the-llm with a digest: $IMAGE"
+              exit 1
+              ;;
+          esac
+          echo "name=${IMAGE%@*}" >> "$GITHUB_OUTPUT"
+          echo "digest=${IMAGE#*@}" >> "$GITHUB_OUTPUT"
+
+      - name: Sign in to the GitHub Container Registry
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: echo "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.subject.outputs.name }}
+          subject-digest: ${{ steps.subject.outputs.digest }}
+          push-to-registry: true
