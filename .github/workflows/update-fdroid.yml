@@ -1,14 +1,26 @@
 name: Update F-Droid
 
-# Starts the Publish workflow in kevin-the-llm/fdroid, so a new release is
-# offered there within minutes instead of at fdroid's next six-hourly run.
-# Call it from a job that runs after the release is made, and pass the
-# release bot's secrets. Without them it leaves a warning and stays green.
+# Pins a new app release in kevin-the-llm/fdroid. It reads the package name
+# and versionCode from the release's APK, then opens a PR there that sets
+# CurrentVersion and CurrentVersionCode in metadata/<package>.yml. The PR
+# changes only those two lines, so the reviews skip Claude and the merge bot
+# merges it; the merge starts fdroid's Publish workflow.
 #
-# The release bot is a GitHub App with only Actions: read and write,
-# installed on the fdroid repo alone.
+# Call it from a job that runs after the release is made:
+#   uses: kevin-the-llm/.github/.github/workflows/update-fdroid.yml@<sha>
+#   with: { tag: v1.2.3 }
+#   secrets: RELEASE_BOT_CLIENT_ID and RELEASE_BOT_PRIVATE_KEY
+# Without the secrets it leaves a warning and stays green.
+#
+# The release bot is a GitHub App with Contents and Pull requests: read and
+# write, installed on the fdroid repo and the app repos.
 on:
   workflow_call:
+    inputs:
+      tag:
+        description: The release tag that holds the APK, like v1.2.3.
+        type: string
+        required: true
     secrets:
       RELEASE_BOT_CLIENT_ID:
         required: false
@@ -20,8 +32,9 @@ permissions: {}
 jobs:
   update-fdroid:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions: {}
+    timeout-minutes: 10
+    permissions:
+      contents: read      # to download the APK from this repo's release
     steps:
       - name: Is the release bot set up?
         id: bot-secrets
@@ -29,13 +42,41 @@ jobs:
           RELEASE_BOT_CLIENT_ID: ${{ secrets.RELEASE_BOT_CLIENT_ID }}
         run: |
           if [ -z "$RELEASE_BOT_CLIENT_ID" ]; then
-            echo "::warning::RELEASE_BOT_CLIENT_ID is not set, so F-Droid picks up this release at its next scheduled run."
+            echo "::warning::RELEASE_BOT_CLIENT_ID is not set, so F-Droid keeps the old version until someone pins this one."
             echo "ready=false" >> "$GITHUB_OUTPUT"
           else
             echo "ready=true" >> "$GITHUB_OUTPUT"
           fi
 
-      # The token can only start workflows in the fdroid repo, nothing else.
+      # The package and versionCode come from the APK itself, so they can
+      # never disagree with what F-Droid will see.
+      - name: Read the APK's package and versionCode
+        id: apk
+        if: steps.bot-secrets.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*.apk' --dir apk
+          apk_file=$(ls apk/*.apk | head -1)
+          aapt2=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -1)
+          badging=$("$aapt2" dump badging "$apk_file" | head -1)
+          package=$(sed -E "s/.* name='([^']+)'.*/\1/" <<<"$badging")
+          version_code=$(sed -E "s/.* versionCode='([0-9]+)'.*/\1/" <<<"$badging")
+          version_name=$(sed -E "s/.* versionName='([^']+)'.*/\1/" <<<"$badging")
+          if [ "v$version_name" != "$TAG" ]; then
+            echo "::error::The APK says version $version_name, but the release is $TAG."
+            exit 1
+          fi
+          echo "$package $version_name ($version_code)"
+          {
+            echo "package=$package"
+            echo "version=$version_name"
+            echo "version_code=$version_code"
+          } >> "$GITHUB_OUTPUT"
+
+      # The token can only write to the fdroid repo, nothing else.
       - name: Sign in as the release bot
         id: bot
         if: steps.bot-secrets.outputs.ready == 'true'
@@ -45,13 +86,56 @@ jobs:
           private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: fdroid
-          permission-actions: write
+          permission-contents: write
+          permission-pull-requests: write
 
-      - name: Start the F-Droid Publish workflow
+      # Uses the contents API, not git, so the commit is made (and signed)
+      # by GitHub as the release bot, and no token is written to disk.
+      - name: Open the version pin PR in fdroid
         if: steps.bot-secrets.outputs.ready == 'true'
         env:
           GH_TOKEN: ${{ steps.bot.outputs.token }}
           FDROID_REPO: ${{ github.repository_owner }}/fdroid
+          PACKAGE: ${{ steps.apk.outputs.package }}
+          VERSION: ${{ steps.apk.outputs.version }}
+          VERSION_CODE: ${{ steps.apk.outputs.version_code }}
         run: |
-          gh api --method POST "repos/$FDROID_REPO/actions/workflows/publish.yml/dispatches" -f ref=main
-          echo "Started the Publish workflow in $FDROID_REPO."
+          set -euo pipefail
+          metadata_path="metadata/$PACKAGE.yml"
+          branch="fdroid-bump/$PACKAGE-$VERSION"
+
+          if ! gh api "repos/$FDROID_REPO/contents/$metadata_path?ref=main" > current.json; then
+            echo "::error::$FDROID_REPO has no $metadata_path. Add the app there first."
+            exit 1
+          fi
+          jq -r '.content' current.json | base64 -d > metadata.yml
+
+          if grep -qx "CurrentVersionCode: $VERSION_CODE" metadata.yml; then
+            echo "F-Droid already pins $PACKAGE $VERSION. Nothing to do."
+            exit 0
+          fi
+          if ! grep -q '^CurrentVersionCode: ' metadata.yml; then
+            echo "::error::$metadata_path has no CurrentVersion / CurrentVersionCode lines to update."
+            exit 1
+          fi
+          sed -i -E "s/^CurrentVersion: .*/CurrentVersion: $VERSION/; s/^CurrentVersionCode: .*/CurrentVersionCode: $VERSION_CODE/" metadata.yml
+
+          # An older pin PR for this app must not merge after this one.
+          old_prs=$(gh pr list --repo "$FDROID_REPO" --state open --json number,headRefName \
+            --jq ".[] | select(.headRefName | startswith(\"fdroid-bump/$PACKAGE-\")) | .number")
+          for old_pr in $old_prs; do
+            gh pr close "$old_pr" --repo "$FDROID_REPO" --delete-branch \
+              --comment "Replaced by the pin for $VERSION."
+          done
+
+          main_sha=$(gh api "repos/$FDROID_REPO/git/ref/heads/main" --jq '.object.sha')
+          gh api "repos/$FDROID_REPO/git/refs" -f ref="refs/heads/$branch" -f sha="$main_sha" > /dev/null
+          gh api -X PUT "repos/$FDROID_REPO/contents/$metadata_path" \
+            -f branch="$branch" \
+            -f sha="$(jq -r '.sha' current.json)" \
+            -f message="chore: pin $PACKAGE $VERSION" \
+            -f content="$(base64 -w0 metadata.yml)" > /dev/null
+
+          gh pr create --repo "$FDROID_REPO" --base main --head "$branch" \
+            --title "chore: pin $PACKAGE $VERSION" \
+            --body "Pins $PACKAGE $VERSION (versionCode $VERSION_CODE) from $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/v$VERSION. Opened by the release workflow."
