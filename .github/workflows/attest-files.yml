@@ -1,0 +1,43 @@
+name: Attest files
+
+# Signs SLSA build provenance for files that a build job in the calling run
+# uploaded as an artifact. It runs as its own job, so the build steps never
+# hold the signing token: that split is what makes it SLSA Build Level 3.
+#
+# Call it from a job with these permissions:
+#   id-token: write
+#   attestations: write
+#
+# Check a file with:
+#   gh attestation verify FILE --repo kevin-the-llm/REPO \
+#     --signer-workflow kevin-the-llm/.github/.github/workflows/attest-files.yml
+on:
+  workflow_call:
+    inputs:
+      artifact-name:
+        description: The artifact that the build job uploaded.
+        type: string
+        required: true
+      subject-path:
+        description: The files in the artifact to attest, as a glob.
+        type: string
+        default: "*"
+
+permissions: {}
+
+jobs:
+  attest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write       # to get the Sigstore signing certificate
+      attestations: write   # to store the attestation on the calling repo
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.artifact-name }}
+          path: subjects
+
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: subjects/${{ inputs.subject-path }}
