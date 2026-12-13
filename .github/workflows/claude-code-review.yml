@@ -1,35 +1,302 @@
-# Claude bug review, from kevin-the-llm/.github (changes there reach every
-# Kevin repo). Clean -> the merge bot approves and turns on auto-merge.
+# Callers: Kevin repos, at @main, so a change here reaches every repo at once.
 #
-# Keep the job id "review": the check is "review / review", and the
-# protect-main ruleset requires that name.
+# Runs on every push to a pull request, in two modes:
+#   review: the first run on a PR. Claude looks for problems and posts an
+#           inline comment on each one, tagged "[Claude review]".
+#   verify: every later run. Claude does NOT look for new problems. It reads
+#           its earlier comments, checks the current code to see whether each
+#           one is fixed, and replies "Fixed" on the ones that now are.
+# The mode comes from the summary comment this workflow posts (it carries a
+# hidden marker): no summary yet means review.
+#
+# The check fails while any of Claude's findings is still open, and passes
+# when there are none. Claude signs in with your Claude subscription
+# through the CLAUDE_CODE_OAUTH_TOKEN repository secret (`claude setup-token`).
 name: Claude code review
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_call:
+    inputs:
+      project_context:
+        description: A few lines on what the calling repo is, for Claude.
+        type: string
+        default: "Read README.md and CLAUDE.md (if present) to learn what this repository is."
+      allowed_bots:
+        description: Bots (comma separated) whose PRs Claude may review.
+        type: string
+        default: ""
+      merge_method:
+        description: >-
+          How the merge bot merges a clean PR: squash (default), merge or
+          rebase. Must be allowed by the repo's settings and branch rules
+          (the *-family forks allow only merge commits, so upstream syncs
+          keep upstream's history).
+        type: string
+        default: "squash"
+      model:
+        description: The Claude model that reviews.
+        type: string
+        default: "claude-opus-5-5"
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN:
+        required: true
+      MERGE_BOT_CLIENT_ID:
+        required: true
+      MERGE_BOT_PRIVATE_KEY:
+        required: true
 
-# One run per pull request at a time. A new push waits instead of stopping
-# the running review, so a review never leaves comments without its summary.
-concurrency:
-  group: claude-code-review-${{ github.event.pull_request.number }}
-  cancel-in-progress: false
+# Concurrency (one run per PR, never cancelled midway) is set in the
+# calling workflow: a group here as well would deadlock with it.
 
 permissions:
   contents: read
 
 jobs:
   review:
+    # Skip drafts: the review starts when the PR is marked ready.
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
     permissions:
       contents: read
-      pull-requests: read
-    uses: kevin-the-llm/.github/.github/workflows/claude-code-review.yml@main
-    with:
-      project_context: >-
-        Org profile, community files and reusable workflows (attestation and the
-        Claude reviews) that every Kevin repo calls at @main. Watch for changes that
-        expose secrets, widen workflow permissions, or weaken the reviews.
-    secrets:
-      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-      MERGE_BOT_CLIENT_ID: ${{ secrets.MERGE_BOT_CLIENT_ID }}
-      MERGE_BOT_PRIVATE_KEY: ${{ secrets.MERGE_BOT_PRIVATE_KEY }}
+      pull-requests: read    # find the summary comment; the bot posts everything
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      # Everything this job posts (Claude's comments, replies, the summary,
+      # the approval) comes from the merge bot, signed in from its secrets.
+      - name: Sign in as the merge bot
+        id: bot
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.MERGE_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.MERGE_BOT_PRIVATE_KEY }}
+          permission-pull-requests: write
+          permission-contents: read   # the action fetches the base branch
+
+      - name: First review or follow-up?
+        id: mode
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          BOT: ${{ steps.bot.outputs.app-slug }}[bot]
+        run: |
+          set -euo pipefail
+          id=$(gh api "repos/$REPO/issues/$PR/comments?per_page=100" \
+            --jq '[.[] | select(.user.login == $ENV.BOT and (.body | contains("<!-- claude-code-review -->")))][0].id // empty')
+          if [ -n "$id" ]; then mode=verify; else mode=review; fi
+          echo "Mode: $mode"
+          { echo "mode=$mode"; echo "summary_id=$id"; } >> "$GITHUB_OUTPUT"
+
+      - name: Code review (Claude)
+        id: claude
+        uses: anthropics/claude-code-action@55f40d5a5f8e26ab89392273c9ba4aa91db07a19 # v1.0.295
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # The action refuses bot-started runs unless the bot is listed.
+          allowed_bots: ${{ inputs.allowed_bots }}
+          # the merge bot's token, so Claude's comments appear as that bot. The
+          # Claude GitHub App is not needed.
+          github_token: ${{ steps.bot.outputs.token }}
+          prompt: |
+            REPO: ${{ github.repository }}
+            PR NUMBER: ${{ github.event.pull_request.number }}
+            MODE: ${{ steps.mode.outputs.mode }}
+
+            You are a senior engineer doing code review on this pull request.
+
+            ${{ inputs.project_context }}
+
+            Your earlier inline comments on this PR, with their replies, are
+            at: gh api repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/comments
+            Yours are the ones by ${{ steps.bot.outputs.app-slug }}[bot] whose body starts with
+            "[Claude review]". Ignore all other comments.
+
+            IF MODE IS review:
+              Read the change with `gh pr diff` and `gh pr view`. Then open
+              EVERY changed source file in full with Read (not only the
+              diff hunks), and Grep for the callers and users of each
+              function, class, method or setting the PR changes, so you
+              judge each change in context. Skip only generated files,
+              lock files and binary assets.
+              Review ONLY what this pull request adds or changes.
+              Look for real problems a careful reviewer would block on:
+              - bugs and logic errors, wrong edge cases, null/async misuse
+              - resource and lifecycle bugs (leaks, use after close,
+                races, missing cleanup)
+              - broken error handling: swallowed errors, crashes on bad
+                server data
+              - changes that break existing behaviour or tests
+              - clear violations of CLAUDE.md or the repo's lint config
+              Only report a problem you are at least 80% sure is real. Do
+              NOT report style, naming, formatting, nitpicks, or anything
+              the repo's CI checks already catch.
+              Security belongs to the separate security review.
+              For each finding, post an inline comment on the line with
+              mcp__github_inline_comment__create_inline_comment. Start its
+              body with "[Claude review]", then the severity (HIGH, MEDIUM or LOW),
+              what is wrong, and the fix.
+              Return open_findings = the number of comments you posted.
+
+            IF MODE IS verify:
+              Do NOT look for new problems and do NOT post new findings.
+              For each of your earlier comments (top-level comments only,
+              not replies) that has no reply from you starting with
+              "[Claude review]: Fixed", open the file in the checkout (the PR's
+              current code) and decide whether the problem is fixed. The
+              line may have moved: find the code by what it does, not by
+              line number. A deleted line or file counts as fixed only if
+              the problem went with it.
+              - Fixed: reply to that comment with a body starting
+                "[Claude review]: Fixed." and one line on how. Reply with
+                gh api -X POST repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/comments/<comment id>/replies -f body="..."
+              - Not fixed: do not reply.
+              Return open_findings = the number of your earlier findings
+              that are still not fixed (count the ones already marked
+              Fixed as fixed).
+
+            In both modes, also return a one-line summary, and files_read:
+            every file path you opened with Read.
+          claude_args: |
+            --max-turns 50
+            --model ${{ inputs.model }}
+            --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr diff:*),Bash(gh pr view:*),Bash(gh api repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/comments:*),Bash(gh api -X POST repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/comments/*/replies *),Read,Grep,Glob"
+            --json-schema '{"type":"object","properties":{"open_findings":{"type":"integer","minimum":0},"summary":{"type":"string"},"files_read":{"type":"array","items":{"type":"string"}}},"required":["open_findings","summary","files_read"]}'
+
+      # One summary comment per PR, updated by every run. Its hidden marker
+      # is what switches later runs to verify mode.
+      - name: Post the summary and fail on open findings
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          MODE: ${{ steps.mode.outputs.mode }}
+          SUMMARY_ID: ${{ steps.mode.outputs.summary_id }}
+          RESULT: ${{ steps.claude.outputs.structured_output }}
+        run: |
+          set -euo pipefail
+          if [ -z "$RESULT" ]; then
+            echo "::error::Claude returned no result. See the step above."
+            exit 1
+          fi
+          n=$(jq -r '.open_findings' <<<"$RESULT")
+          line=$(jq -r '.summary' <<<"$RESULT")
+          read_n=$(jq -r '.files_read | length' <<<"$RESULT")
+          read_list=$(jq -r '.files_read | map("`" + . + "`") | join(", ")' <<<"$RESULT")
+          if [ "$n" -gt 0 ]; then status="$n open finding(s). Fix them and push; the next run checks the fixes."; else status="No open findings."; fi
+          {
+            echo "<!-- claude-code-review -->"
+            echo "**Claude code review** ($MODE run on ${SHA:0:7}): $status"
+            echo
+            echo "$line"
+            echo
+            if [ "$read_n" -gt 0 ]; then echo "<sub>Read $read_n file(s): $read_list</sub>"; else echo "<sub>Read no files beyond the diff.</sub>"; fi
+          } > summary.md
+          if [ -n "$SUMMARY_ID" ]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$SUMMARY_ID" -F body=@summary.md >/dev/null
+          else
+            gh api "repos/$REPO/issues/$PR/comments" -F body=@summary.md >/dev/null
+          fi
+          cat summary.md
+          if [ "$n" -gt 0 ]; then
+            echo "::error::$n open finding(s) from Claude on this pull request."
+            exit 1
+          fi
+
+      # Reached only when the step above passed: no open findings. The
+      # repository's own bot approves, so the approval counts toward the
+      # main-branch rule (needs one approval from someone other than the
+      # last pusher). The approval has no text: the summary comment already
+      # says why.
+      # A second token with the extra rights auto-merge needs.
+      - name: Sign in as the merge bot to merge
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.MERGE_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.MERGE_BOT_PRIVATE_KEY }}
+          permission-pull-requests: write
+          permission-contents: write
+          permission-checks: read
+
+      - name: Approve as the merge bot
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$REPO/pulls/$PR/reviews" -f event=APPROVE -f commit_id="$SHA" >/dev/null
+          echo "Approved $SHA"
+
+      # The merge bot also turns on auto-merge (inputs.merge_method, squash by
+      # default), so GitHub merges the PR once every required check is green. A merge made with an app's
+      # token still starts push-to-main workflows; one made with the
+      # workflow's own token would not. If nothing required is still pending
+      # ("clean", or "unstable" while this check itself still runs), GitHub
+      # refuses auto-merge, so the bot merges straight away, but only
+      # after checking that every other check passed on this commit.
+      - name: Merge when green
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          NODE_ID: ${{ github.event.pull_request.node_id }}
+          BASE: ${{ github.event.pull_request.base.ref }}
+          SELF_CHECK: review
+          MERGE_METHOD: ${{ inputs.merge_method }}
+        run: |
+          set -uo pipefail
+          case "$MERGE_METHOD" in
+            squash|merge|rebase) ;;
+            *) echo "::error::merge_method must be squash, merge or rebase, not '$MERGE_METHOD'."; exit 1 ;;
+          esac
+          # A PR labelled "hold-merge" is approved but left for a person to
+          # merge. Read the live labels: a bot may add them after opening.
+          if ! labels=$(gh api "repos/$REPO/issues/$PR/labels" --jq '.[].name'); then
+            echo "::error::Could not read the PR's labels, so not merging."
+            exit 1
+          fi
+          if grep -qxF hold-merge <<<"$labels"; then
+            # An earlier run may have turned auto-merge on; turn it off.
+            gh api graphql -f id="$NODE_ID" -f query='
+                mutation($id: ID!) {
+                  disablePullRequestAutoMerge(input: {pullRequestId: $id}) { clientMutationId }
+                }' >/dev/null 2>&1 || true
+            echo "Labelled hold-merge: approved, left for a person to merge."
+            exit 0
+          fi
+          if gh api graphql -f id="$NODE_ID" -f method="${MERGE_METHOD^^}" -f query='
+              mutation($id: ID!, $method: PullRequestMergeMethod!) {
+                enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: $method}) { clientMutationId }
+              }' >/tmp/am.json 2>&1; then
+            echo "Auto-merge is on."
+          elif grep -qiE "(clean|unstable) status" /tmp/am.json; then
+            # The merge bot may be allowed to bypass the main-branch rule, so
+            # check for ourselves that every other check passed on this commit.
+            # The list comes from the branch's rules, so it never drifts from
+            # the ruleset. This job's own check is still running: skip it.
+            need=$(gh api "repos/$REPO/rules/branches/$BASE" \
+              --jq '.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context')
+            runs=$(gh api "repos/$REPO/commits/$SHA/check-runs?per_page=100" \
+              --jq '.check_runs[] | "\(.name)\t\(.status)\t\(.conclusion)"')
+            while IFS= read -r c; do
+              [ -z "$c" ] && continue
+              case "$c" in "$SELF_CHECK"|*" / $SELF_CHECK") continue ;; esac
+              if ! grep -qxF "$c"$'\t'"completed"$'\t'"success" <<<"$runs"; then
+                echo "::warning::Not merging: check '$c' has not passed on ${SHA:0:7}."
+                exit 0
+              fi
+            done <<<"$need"
+            gh api -X PUT "repos/$REPO/pulls/$PR/merge" -f merge_method="$MERGE_METHOD" -f sha="$SHA" >/dev/null && echo "Merged."
+          else
+            cat /tmp/am.json
+            echo "::warning::Could not turn on auto-merge. Is Settings > General > Allow auto-merge ticked?"
+          fi
