@@ -1,0 +1,32 @@
+# Callers: Kevin repos, at @main, so a change here reaches every repo at once.
+#
+# Fails when a pull request's description still carries the
+# "Requested by … · project thread" line that Claude project threads add.
+# The check reads the live description, so callers must also trigger on
+# "edited": deleting the line then turns the check green without a push.
+name: PR description check
+
+on:
+  workflow_call:
+
+permissions: {}
+
+jobs:
+  description:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Reject the Claude project-thread line
+        env:
+          # Passed through env, never pasted into the script, so the
+          # description can't inject shell commands.
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -euo pipefail
+          # Match the link, not the words, so an ordinary "requested by" passes.
+          if printf '%s' "$PR_BODY" | grep -qF 'claude.ai/code/project'; then
+            echo "::error::Remove the 'Requested by … · project thread' line from the PR description."
+            exit 1
+          fi
+          echo "No project-thread line in the description."
