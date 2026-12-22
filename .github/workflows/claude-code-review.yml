@@ -24,8 +24,9 @@ on:
       allowed_bots:
         description: Bots (comma separated) whose PRs Claude may review.
         type: string
-        # The homeserver's Renovate opens the weekly dependency PRs in every Kevin repo.
-        default: "homeserver-renovate-bot"
+        # The homeserver's Renovate opens the weekly dependency PRs, and the
+        # release bot opens release-please's release PRs, in the Kevin repos.
+        default: "homeserver-renovate-bot,kevin-llm-release-bot"
       merge_method:
         description: >-
           How the merge bot merges a clean PR: squash (default), merge or
