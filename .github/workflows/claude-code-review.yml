@@ -24,8 +24,17 @@ on:
       allowed_bots:
         description: Bots (comma separated) whose PRs Claude may review.
         type: string
-        # The homeserver's Renovate opens the weekly dependency PRs in every Kevin repo.
-        default: "homeserver-renovate-bot"
+        # The homeserver's Renovate opens the weekly dependency PRs in every
+        # Kevin repo. The release bot is here so a release PR that fails the
+        # release-PR gate still gets a full review instead of a refusal.
+        default: "homeserver-renovate-bot,kevin-llm-release-bot"
+      release_bot:
+        description: >-
+          The GitHub App (slug) that opens release-please PRs and F-Droid
+          version pins. Its PRs skip Claude when they change only version
+          lines (see "Release PR from the release bot?").
+        type: string
+        default: "kevin-llm-release-bot"
       merge_method:
         description: >-
           How the merge bot merges a clean PR: squash (default), merge or
@@ -93,7 +102,94 @@ jobs:
           echo "Mode: $mode"
           { echo "mode=$mode"; echo "summary_id=$id"; } >> "$GITHUB_OUTPUT"
 
+      # A release PR skips Claude: release-please's version bump, or the
+      # F-Droid version pin. It counts only when the release bot opened it from
+      # its own branch AND every changed line is a version line or changelog
+      # text, so a person pushing code to that branch still gets a review.
+      - name: Release PR from the release bot?
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          RELEASE_BOT: ${{ inputs.release_bot }}[bot]
+        run: |
+          set -euo pipefail
+
+          # Prints the pattern every changed line of FILE must match, or
+          # nothing when the file may not change in a release PR.
+          allowed_lines_for() {
+            case "$1" in
+              CHANGELOG.md|*/CHANGELOG.md|VERSION|.release-please-manifest.json) echo '.*' ;;
+              pubspec.yaml|charts/*/Chart.yaml) echo '^version: [0-9]+\.[0-9]+\.[0-9]+(\+[0-9]+)?$' ;;
+              metadata/*.yml) echo '^(CurrentVersion: [0-9]+\.[0-9]+\.[0-9]+|CurrentVersionCode: [0-9]+)$' ;;
+            esac
+          }
+
+          # Returns 0 when one changed file (one JSON object from the PR
+          # files API) holds only allowed changes.
+          file_is_allowed() {
+            local file_json="$1"
+            local filename status pattern changed_lines
+            filename=$(jq -r '.filename' <<<"$file_json")
+            status=$(jq -r '.status' <<<"$file_json")
+            pattern=$(allowed_lines_for "$filename")
+            if [ -z "$pattern" ]; then
+              echo "Not a release file: $filename"
+              return 1
+            fi
+            # Only a changelog may be new: the first release PR creates it.
+            if [ "$status" != modified ] && [ "$(basename "$filename")" != CHANGELOG.md ]; then
+              echo "File is $status, not modified: $filename"
+              return 1
+            fi
+            if [ "$pattern" = '.*' ]; then
+              return 0
+            fi
+            # Lines that start with + or - are the changes; drop that sign.
+            changed_lines=$(jq -r '.patch // ""' <<<"$file_json" | grep -E '^[+-]' | cut -c2- || true)
+            if [ -z "$changed_lines" ]; then
+              echo "No line changes to check in $filename"
+              return 1
+            fi
+            if grep -qvE "$pattern" <<<"$changed_lines"; then
+              echo "A changed line is not a version line in $filename"
+              return 1
+            fi
+          }
+
+          # Returns 0 when the PR is the release bot's, from its own branch.
+          opened_by_release_bot() {
+            [ "$PR_AUTHOR" = "$RELEASE_BOT" ] || return 1
+            [ "$HEAD_REPO" = "$REPO" ] || return 1
+            case "$HEAD_REF" in
+              release-please--branches--*|fdroid-bump/*) return 0 ;;
+            esac
+            return 1
+          }
+
+          skip=false
+          if opened_by_release_bot; then
+            skip=true
+            files=$(gh api --paginate "repos/$REPO/pulls/$PR/files?per_page=100" --jq '.[] | tojson')
+            while IFS= read -r file_json; do
+              if ! file_is_allowed "$file_json"; then
+                skip=false
+              fi
+            done <<<"$files"
+          fi
+          if [ "$skip" = true ]; then
+            echo "Release PR with version changes only: Claude is skipped." | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Not a release-only PR: Claude reviews it."
+          fi
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
+
       - name: Code review (Claude)
+        if: steps.gate.outputs.skip != 'true'
         id: claude
         uses: anthropics/claude-code-action@55f40d5a5f8e26ab89392273c9ba4aa91db07a19 # v1.0.295
         with:
@@ -171,6 +267,7 @@ jobs:
       # One summary comment per PR, updated by every run. Its hidden marker
       # is what switches later runs to verify mode.
       - name: Post the summary and fail on open findings
+        if: steps.gate.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ steps.bot.outputs.token }}
           REPO: ${{ github.repository }}
