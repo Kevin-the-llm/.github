@@ -1,6 +1,6 @@
 # Callers: Kevin repos, at @main, so a change here reaches every repo at once.
 #
-# Runs on every push to a pull request, in two modes:
+# Runs on every push to a pull request, in one of two modes:
 #   review: the first run on a PR. Claude looks for problems and posts an
 #           inline comment on each one, tagged "[Claude review]".
 #   verify: every later run. Claude does NOT look for new problems. It reads
@@ -8,6 +8,9 @@
 #           one is fixed, and replies "Fixed" on the ones that now are.
 # The mode comes from the summary comment this workflow posts (it carries a
 # hidden marker): no summary yet means review.
+#
+# A caller that sets review_every_push gets a third mode, "both", in place of
+# verify: Claude checks its earlier comments and also looks for new problems.
 #
 # The check fails while any of Claude's findings is still open, and passes
 # when there are none. Claude signs in with your Claude subscription
@@ -35,6 +38,12 @@ on:
           keep upstream's history).
         type: string
         default: "squash"
+      review_every_push:
+        description: >-
+          Look for new problems on every push, not only on the first run.
+          Off by default, because each push then costs a full review.
+        type: boolean
+        default: false
       model:
         description: The Claude model that reviews.
         type: string
@@ -86,11 +95,18 @@ jobs:
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
           BOT: ${{ steps.bot.outputs.app-slug }}[bot]
+          REVIEW_EVERY_PUSH: ${{ inputs.review_every_push }}
         run: |
           set -euo pipefail
           id=$(gh api "repos/$REPO/issues/$PR/comments?per_page=100" \
             --jq '[.[] | select(.user.login == $ENV.BOT and (.body | contains("<!-- claude-code-review -->")))][0].id // empty')
-          if [ -n "$id" ]; then mode=verify; else mode=review; fi
+          if [ -z "$id" ]; then
+            mode=review
+          elif [ "$REVIEW_EVERY_PUSH" = "true" ]; then
+            mode=both
+          else
+            mode=verify
+          fi
           echo "Mode: $mode"
           { echo "mode=$mode"; echo "summary_id=$id"; } >> "$GITHUB_OUTPUT"
 
@@ -161,7 +177,15 @@ jobs:
               that are still not fixed (count the ones already marked
               Fixed as fixed).
 
-            In both modes, also return a one-line summary, and files_read:
+            IF MODE IS both:
+              First do everything under "IF MODE IS verify", except its first
+              sentence. Then do everything under "IF MODE IS review" for the
+              whole pull request as it is now. Do not post a problem again
+              while one of your earlier comments on it is still open.
+              Return open_findings = your earlier findings that are still
+              not fixed, plus the comments you posted in this run.
+
+            In every mode, also return a one-line summary, and files_read:
             every file path you opened with Read.
           claude_args: |
             --max-turns 50
@@ -170,7 +194,7 @@ jobs:
             --json-schema '{"type":"object","properties":{"open_findings":{"type":"integer","minimum":0},"summary":{"type":"string"},"files_read":{"type":"array","items":{"type":"string"}}},"required":["open_findings","summary","files_read"]}'
 
       # One summary comment per PR, updated by every run. Its hidden marker
-      # is what switches later runs to verify mode.
+      # is what tells later runs that the first review is done.
       - name: Post the summary and fail on open findings
         env:
           GH_TOKEN: ${{ steps.bot.outputs.token }}
