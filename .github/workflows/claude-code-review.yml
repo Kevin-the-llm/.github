@@ -1,4 +1,5 @@
-# Callers: Kevin repos, at @main, so a change here reaches every repo at once.
+# Callers: Kevin repos, pinned to a commit with a "# main" comment. Renovate
+# moves the pins weekly, so a change here reaches a repo when that PR merges.
 #
 # Runs on every push to a pull request, in one of two modes:
 #   review: the first run on a PR. Claude looks for problems and posts an
