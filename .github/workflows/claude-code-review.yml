@@ -45,6 +45,12 @@ on:
           Off by default, because each push then costs a full review.
         type: boolean
         default: false
+      bots_environment:
+        description: >-
+          The GitHub Environment that holds the bot keys. Set it when the caller
+          runs on pull_request_target. Empty = keys from the repo's own secrets.
+        type: string
+        default: ""
       model:
         description: The Claude model that reviews.
         type: string
@@ -68,15 +74,27 @@ jobs:
     # Skip drafts: the review starts when the PR is marked ready.
     if: github.event.pull_request.draft == false
     runs-on: ubuntu-latest
+    environment: ${{ inputs.bots_environment }}
     timeout-minutes: 25
     permissions:
       contents: read
       pull-requests: read    # find the summary comment; the bot posts everything
     steps:
+      # A stranger's PR must stop before any step with a key. It fails, not
+      # skips: GitHub counts a skipped required check as passed.
+      - name: Refuse a PR from a fork
+        if: github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository
+        run: |
+          echo "A PR from a fork gets no bot keys, so it is not reviewed here."
+          exit 1
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 1
+          # pull_request_target checks out main by default. The PR's code is
+          # only read here, never run.
+          ref: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.sha || '' }}
 
       # Everything this job posts (Claude's comments, replies, the summary,
       # the approval) comes from the merge bot, signed in from its secrets.
@@ -168,7 +186,9 @@ jobs:
               "[Claude review]: Fixed", open the file in the checkout (the PR's
               current code) and decide whether the problem is fixed. The
               line may have moved: find the code by what it does, not by
-              line number. A deleted line or file counts as fixed only if
+              line number. The PR's own .claude, .mcp.json and CLAUDE.md are
+              in .claude-pr/: the copies in the root are main's.
+              A deleted line or file counts as fixed only if
               the problem went with it.
               - Fixed: reply to that comment with a body starting
                 "[Claude review]: Fixed." and one line on how. Reply with
