@@ -28,7 +28,7 @@ jobs:
     with:
       project_context: >-
         Org profile, community files and reusable workflows (attestation and the
-        Claude reviews) that every Kevin repo calls at @main. Watch for changes that
+        Claude reviews) that every Kevin repo calls, pinned. Watch for changes that
         expose secrets, widen workflow permissions, or weaken the reviews.
     secrets:
       CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}

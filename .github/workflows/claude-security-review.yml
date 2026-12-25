@@ -14,7 +14,8 @@
 # when there are none. Claude signs in with your Claude subscription
 # through the CLAUDE_CODE_OAUTH_TOKEN repository secret (`claude setup-token`).
 #
-# Callers: Kevin repos, at @main, so a change here reaches every repo at once.
+# Callers: Kevin repos, pinned to a commit with a "# main" comment. Renovate
+# moves the pins weekly, so a change here reaches a repo when that PR merges.
 name: Claude security review
 
 on:
