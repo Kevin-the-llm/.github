@@ -24,7 +24,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-    uses: kevin-the-llm/.github/.github/workflows/claude-security-review.yml@main
+    uses: kevin-the-llm/.github/.github/workflows/claude-security-review.yml@3a218d30bc7a827995487f9ff281a22a9900f4b1 # main
     with:
       project_context: >-
         Org profile, community files and reusable workflows (attestation and the
